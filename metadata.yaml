@@ -1,6 +1,6 @@
 name: astrbot_plugin_keyword_wakeup
 author: ma114514
-version: "1.1.0"
+version: "1.2.0"
 display_name: 指定群关键词唤醒
 desc: 在指定 QQ 群命中关键词时，用聊天模型或专用判断模型识别是否需要回复。
 repo: https://github.com/ma114514/astrbot_plugin_keyword_wakeup

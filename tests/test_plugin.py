@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from zipfile import ZipFile
 
 import yaml
@@ -142,9 +142,14 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         )
         self.context.decision.yes_no = AsyncMock(return_value=True)
         self.plugin = None
-        (self.handler,) = star_handlers_registry.get_handlers_by_module_name(
-            KeywordWakeupPlugin.__module__
-        )
+        handlers = {
+            h.handler_name: h
+            for h in star_handlers_registry.get_handlers_by_module_name(
+                KeywordWakeupPlugin.__module__
+            )
+        }
+        self.handler = handlers["on_group_message"]
+        self.diagnostic = handlers["diagnose"]
         await self.configure()
 
     async def configure(self, **overrides):
@@ -165,6 +170,19 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(event.get_extra("provider_request"))
         self.assertFalse(event.is_stopped())
         return event.is_at_or_wake_command
+
+    async def diagnose(self, *, admin=True, blocked=False, **kwargs):
+        event = message("关键词诊断", wake=True, **kwargs)
+        event.role = "admin" if admin else "member"
+        event.should_call_llm(blocked)
+        if not all(
+            f.filter(event, self.core_config) for f in self.diagnostic.event_filters
+        ):
+            return None
+        (result,) = [r async for r in self.plugin.diagnose(event)]
+        self.assertTrue(event.call_llm)
+        self.assertTrue(event.is_stopped())
+        return result.chain[0].text
 
     def state(self):
         return json.loads(self.context.llm_generate.await_args.kwargs["prompt"])
@@ -298,6 +316,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(self.plugin.logger, "WARNING"):
             self.assertFalse(await self.dispatch(message()))
         self.assertTrue(cancelled.is_set())
+        self.assertIn("判断超时 1 次", await self.diagnose())
+        self.assertIn("判断中 0", await self.diagnose())
         self.context.llm_generate.assert_not_awaited()
 
     async def test_cancellation_propagates(self):
@@ -437,6 +457,169 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatch(message())
         self.assertEqual(self.state()["history"], [])
 
+    async def test_diagnostics_permissions_and_scope(self):
+        for options in ({"admin": False}, {"private": True}, {"adapter": "telegram"}):
+            with self.subTest(options=options):
+                self.assertIsNone(await self.diagnose(**options))
+        self.assertIn("本群不在群列表中", await self.diagnose(group="789"))
+        self.assertFalse(self.plugin._activity)
+        await self.configure(group_ids=[])
+        self.assertIn("请填写群列表和关键词", await self.diagnose())
+        with self.assertLogs("astrbot", "WARNING"):
+            await self.configure(max_concurrent_judgments=-1)
+        self.assertIn("配置无效", await self.diagnose())
+        self.context.llm_generate.assert_not_awaited()
+        self.context.decision.yes_no.assert_not_awaited()
+        self.assertFalse(self.plugin._history)
+
+    async def test_diagnostics_private_and_session_specific(self):
+        await self.configure(
+            judge_provider_id="secret-provider", judge_prompt="保密规则"
+        )
+        await self.dispatch(message("小助手 保密原文"))
+        self.core_config["provider_settings"].update(enable=False, wake_prefix="/AI")
+        report = await self.diagnose(blocked=True)
+        self.assertIn("本群关键词唤醒已配置", report)
+        self.assertIn("AI 已关闭，需要额外唤醒前缀", report)
+        self.assertIn("禁止标记已设置", report)
+        self.assertIn("判断中 0，并发上限 2", report)
+        self.assertIn("默认请求被禁止 0 次", report)
+        for private in ("123", "456", "小助手", "保密", "小明", "secret-provider"):
+            self.assertNotIn(private, report)
+        self.core_config["provider_settings"].update(enable=True, wake_prefix="/")
+        report = await self.diagnose()
+        self.assertIn("AI 已开启，无需额外唤醒前缀", report)
+        self.assertIn("禁止标记未设置", report)
+        self.context.llm_generate.assert_awaited_once()
+
+    async def test_recent_timeout_and_veto_expire_by_group(self):
+        self.context.llm_generate.side_effect = TimeoutError
+        with patch(f"{NAME}.main.monotonic", return_value=20) as clock:
+            with self.assertLogs(self.plugin.logger, "WARNING"):
+                for _ in range(3):
+                    self.assertFalse(await self.dispatch(message()))
+            blocked = message()
+            blocked.should_call_llm(True)
+            self.assertFalse(await self.dispatch(blocked))
+            self.assertEqual(len(next(iter(self.plugin._activity.values())).recent), 1)
+            clock.return_value = 619
+            with self.assertLogs(self.plugin.logger, "WARNING"):
+                self.assertFalse(await self.dispatch(message()))
+            report = await self.diagnose()
+            self.assertIn("判断超时 4 次", report)
+            self.assertIn("默认请求被禁止 1 次", report)
+            for change in ({"group": "456"}, {"bot": "99"}, {"platform": "qq2"}):
+                other = await self.diagnose(**change)
+                self.assertIn("判断超时 0 次", other)
+                self.assertIn("默认请求被禁止 0 次", other)
+            clock.return_value = 620
+            self.assertIn("判断超时 1 次", await self.diagnose())
+            self.assertIn("默认请求被禁止 0 次", await self.diagnose())
+            clock.return_value = 1219
+            self.assertIn("判断超时 0 次", await self.diagnose())
+
+    async def test_limit_covers_lookup_per_platform_bot_and_group(self):
+        await self.configure(max_concurrent_judgments=1)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def lookup(**kwargs):
+            if not started.is_set():
+                started.set()
+                await release.wait()
+            return "chat"
+
+        self.context.get_current_chat_provider_id.side_effect = lookup
+        task = asyncio.create_task(self.dispatch(message("小助手第一问")))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            skipped = message("小助手第二问", sender="33")
+            self.assertFalse(await asyncio.wait_for(self.dispatch(skipped), 1))
+            self.assertFalse(skipped.call_llm)
+            self.context.get_current_chat_provider_id.assert_awaited_once()
+            self.context.llm_generate.assert_not_awaited()
+            self.assertIn("判断中 1，并发上限 1", await self.diagnose())
+            self.assertIn("并发已满跳过 1 次", await self.diagnose())
+            for change in ({"group": "456"}, {"bot": "99"}, {"platform": "qq2"}):
+                self.assertTrue(await self.dispatch(message(**change)))
+                self.assertIn("并发已满跳过 0 次", await self.diagnose(**change))
+        finally:
+            release.set()
+            self.assertTrue(await task)
+        self.assertEqual(self.state()["history"], [])
+        self.assertTrue(await self.dispatch(message("小助手第三问")))
+        self.assertEqual(
+            [m["text"] for m in self.state()["history"]],
+            ["小助手第一问", "小助手第二问"],
+        )
+        self.assertIn("判断中 0", await self.diagnose())
+
+    async def test_decision_burst_without_history_and_cancel(self):
+        await self.configure(judge_mode="decision", context_messages=0)
+        two_started = asyncio.Event()
+        release = asyncio.Event()
+        decide = self.context.decision.yes_no
+
+        async def wait(**kwargs):
+            if decide.await_count == 2:
+                two_started.set()
+            await release.wait()
+            return True
+
+        decide.side_effect = wait
+        tasks = [asyncio.create_task(self.dispatch(message())) for _ in range(2)]
+        try:
+            await asyncio.wait_for(two_started.wait(), 2)
+            burst = asyncio.gather(*(self.dispatch(message()) for _ in range(50)))
+            self.assertEqual(await asyncio.wait_for(burst, 1), [False] * 50)
+            self.assertEqual(decide.await_count, 2)
+            self.assertIn("并发已满跳过 50 次", await self.diagnose())
+            tasks[0].cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await tasks[0]
+            self.assertIn("判断中 1", await self.diagnose())
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertTrue(await self.dispatch(message()))
+        self.assertEqual(decide.await_count, 3)
+        self.assertFalse(self.plugin._history)
+
+    async def test_unlimited_and_late_veto(self):
+        await self.configure(max_concurrent_judgments=0)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def wait(**kwargs):
+            if self.context.llm_generate.await_count == 5:
+                started.set()
+            await release.wait()
+            return answer()
+
+        self.context.llm_generate.side_effect = wait
+        events = [message() for _ in range(5)]
+        tasks = asyncio.gather(*(self.dispatch(ev) for ev in events))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            self.assertIn("判断中 5，并发上限 不限", await self.diagnose())
+            events[0].should_call_llm(True)
+        finally:
+            release.set()
+            result = await tasks
+        self.assertEqual(result, [False, True, True, True, True])
+        self.assertIn("默认请求被禁止 1 次", await self.diagnose())
+        self.assertTrue(events[0].call_llm)
+
+    async def test_failures_and_reload_release_capacity(self):
+        await self.configure(max_concurrent_judgments=1)
+        self.context.llm_generate.side_effect = [TimeoutError, ValueError, answer()]
+        with self.assertLogs(self.plugin.logger, "WARNING"):
+            for _ in range(2):
+                self.assertFalse(await self.dispatch(message()))
+        self.assertTrue(await self.dispatch(message()))
+        self.assertIn("判断超时 1 次", await self.diagnose())
+        await self.configure()
+        self.assertIn("判断超时 0 次", await self.diagnose())
+        self.assertFalse(self.plugin._activity)
+
     async def test_invalid_and_empty_config_disable_filter(self):
         for change in (
             {"keywords": []},
@@ -446,6 +629,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             {"judge_mode": "unknown"},
             {"judge_timeout": 0},
             {"judge_timeout": 121},
+            *({"max_concurrent_judgments": v} for v in (-1, 33, True, "2", 1.5)),
             {"context_messages": True},
             {"context_messages": 101},
             {"judge_prompt": " "},

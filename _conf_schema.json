@@ -89,5 +89,16 @@
       "step": 1
     },
     "hint": "超时后跳过这条消息，不重试。"
+  },
+  "max_concurrent_judgments": {
+    "description": "每群同时判断上限",
+    "type": "int",
+    "default": 2,
+    "slider": {
+      "min": 0,
+      "max": 32,
+      "step": 1
+    },
+    "hint": "达到上限后跳过新判断，不排队。填 0 不限并发。"
   }
 }

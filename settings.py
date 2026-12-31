@@ -26,6 +26,7 @@ class Settings:
     threshold: float | None
     history_size: int
     timeout: int
+    max_concurrent: int
 
     @classmethod
     def read(cls, config: dict) -> "Settings":
@@ -60,4 +61,5 @@ class Settings:
             threshold=threshold,
             history_size=_integer(config, "context_messages", 0, 100),
             timeout=_integer(config, "judge_timeout", 1, 120),
+            max_concurrent=_integer(config, "max_concurrent_judgments", 0, 32),
         )
